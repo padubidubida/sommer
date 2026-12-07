@@ -239,8 +239,7 @@ load_demo <- function() {
   # data("DT_cpdata") carga a la vez DT_cpdata, GT_cpdata y MP_cpdata
   utils::data("DT_cpdata", package = "enhancer", envir = env)
   geno <- data.frame(id = rownames(env$GT_cpdata), env$GT_cpdata, check.names = FALSE)
-  map <- env$MP_cpdata
-  names(map)[1:3] <- c("Locus", "LG", "Position")
+  map <- env$MP_cpdata          # columnas Locus, Position, LG (por nombre)
   list(geno = geno, map = map, pheno = env$DT_cpdata,
        traits = c("color", "Yield", "FruitAver"))
 }
@@ -314,7 +313,9 @@ main <- function(opt = parse_args()) {
 
   # Mapa
   if (!is.null(map)) {
-    names(map)[1:3] <- c("Locus", "LG", "Position")
+    # Por nombre si existen las columnas Locus/LG/Position; si no, por orden
+    if (!all(c("Locus", "LG", "Position") %in% names(map)))
+      names(map)[1:3] <- c("Locus", "LG", "Position")
     map <- map[, c("Locus", "LG", "Position")]
   } else {
     map <- data.frame(Locus = colnames(M), LG = 1, Position = seq_len(ncol(M)))
