@@ -1,0 +1,355 @@
+#!/usr/bin/env Rscript
+# =============================================================================
+# Análisis QTL/GWAS por GBLUP con sommer para una población BC1 (tomate)
+#
+# Flujo:
+#   1. Leer genotipos, mapa y fenotipos (Excel .xlsx/.xls o CSV).
+#   2. Recodificar los marcadores a -1/0/1 y quedarse con los polimórficos
+#      (en el diseño actual: 500 SNP, de los que ~100 segregan entre parentales).
+#   3. Comprobar la segregación 1:1 esperada en una BC1.
+#   4. Matriz de parentesco genómico: A <- A.mat(M).
+#   5. Para cada carácter: mmes(y ~ 1, random = ~vsm(ism(id), Gu = A)),
+#      heredabilidad, efectos de marcador con meffects_mmes(se = TRUE)
+#      y gráfico Manhattan.
+#   6. Modelo multicarácter (usm(trait)) para las correlaciones genéticas,
+#      junto con las correlaciones fenotípicas.
+#
+# Uso (desde la raíz del repo):
+#   Rscript analysis/qtl_bc1_sommer.R \
+#     geno=datos/genotipos.xlsx map=datos/mapa.xlsx pheno=datos/fenotipos.xlsx \
+#     traits=peso_fruto,brix,firmeza out=resultados
+#
+#   Todos los argumentos son clave=valor. Opcionales:
+#     id=id                 columna con el identificador de la planta
+#     geno_sheet= map_sheet= pheno_sheet=   hoja de Excel (por defecto, la 1ª)
+#     recurrent=A           código del homocigoto del parental recurrente
+#                           cuando los genotipos vienen como letras (A/H/B)
+#     max_na=0.2            máx. proporción de datos faltantes por marcador
+#     alpha=0.05            nivel para el umbral de Bonferroni
+#     multitrait=TRUE       ajustar el modelo multicarácter
+#     demo=TRUE             usar DT_cpdata del paquete enhancer (prueba)
+#
+# Codificación de genotipos aceptada:
+#   * numérica -1/0/1 (se usa tal cual),
+#   * numérica 0/1/2 (dosis; se resta 1),
+#   * numérica 0/1 típica de BC1 (0 = homocigoto recurrente, 1 = heterocigoto;
+#     se pasa a 1/0),
+#   * letras A/H/B o genotipos tipo "AA"/"AB" (homocigoto recurrente = 1,
+#     heterocigoto = 0, otro homocigoto = -1).
+# En una BC1 solo hay dos clases (homocigoto recurrente y heterocigoto), así
+# que el efecto estimado de cada marcador es el contraste entre ambas.
+# =============================================================================
+
+suppressPackageStartupMessages({
+  library(sommer)
+})
+
+# ---------------------------------------------------------------- argumentos
+parse_args <- function(args = commandArgs(trailingOnly = TRUE)) {
+  defaults <- list(geno = NULL, map = NULL, pheno = NULL, traits = NULL,
+                   id = "id", out = "resultados_qtl",
+                   geno_sheet = NULL, map_sheet = NULL, pheno_sheet = NULL,
+                   recurrent = "A", max_na = "0.2", alpha = "0.05",
+                   multitrait = "TRUE", demo = "FALSE")
+  for (a in args) {
+    kv <- strsplit(a, "=", fixed = TRUE)[[1]]
+    if (length(kv) < 2) stop("Argumento no válido (usa clave=valor): ", a)
+    defaults[[kv[1]]] <- paste(kv[-1], collapse = "=")
+  }
+  defaults$max_na <- as.numeric(defaults$max_na)
+  defaults$alpha <- as.numeric(defaults$alpha)
+  defaults$multitrait <- as.logical(defaults$multitrait)
+  defaults$demo <- as.logical(defaults$demo)
+  if (!is.null(defaults$traits))
+    defaults$traits <- trimws(strsplit(defaults$traits, ",")[[1]])
+  defaults
+}
+
+# ---------------------------------------------------------------- lectura
+read_table_any <- function(path, sheet = NULL) {
+  if (!file.exists(path)) stop("No existe el archivo: ", path)
+  ext <- tolower(tools::file_ext(path))
+  if (ext %in% c("xlsx", "xls")) {
+    if (!requireNamespace("readxl", quietly = TRUE))
+      stop("Para leer Excel instala el paquete 'readxl'.")
+    sh <- if (is.null(sheet)) 1 else sheet
+    if (!is.null(sheet) && grepl("^[0-9]+$", sheet)) sh <- as.integer(sheet)
+    as.data.frame(readxl::read_excel(path, sheet = sh), check.names = FALSE)
+  } else if (ext %in% c("csv", "txt", "tsv")) {
+    sep <- if (ext == "tsv") "\t" else ","
+    read.csv(path, sep = sep, check.names = FALSE, stringsAsFactors = FALSE,
+             na.strings = c("NA", "", "-", "."))
+  } else {
+    stop("Formato no soportado: ", ext, " (usa .xlsx, .xls o .csv)")
+  }
+}
+
+# Convierte la tabla de genotipos (id + marcadores) en matriz -1/0/1
+recode_markers <- function(geno, id_col, recurrent = "A") {
+  if (!id_col %in% names(geno))
+    stop("La tabla de genotipos no tiene la columna '", id_col, "'.")
+  ids <- as.character(geno[[id_col]])
+  if (anyDuplicated(ids)) stop("Hay identificadores repetidos en los genotipos.")
+  raw <- geno[, setdiff(names(geno), id_col), drop = FALSE]
+
+  is_num <- vapply(raw, function(x) {
+    x <- x[!is.na(x)]
+    length(x) == 0 || is.numeric(x) || !anyNA(suppressWarnings(as.numeric(x)))
+  }, logical(1))
+
+  if (all(is_num)) {
+    M <- as.matrix(data.frame(lapply(raw, function(x) as.numeric(x)),
+                              check.names = FALSE))
+    vals <- sort(unique(M[!is.na(M)]))
+    if (all(vals %in% c(-1, 0, 1)) && any(vals == -1)) {
+      coding <- "-1/0/1"
+    } else if (all(vals %in% c(0, 1))) {
+      M <- 1 - M                       # 0 = hom. recurrente -> 1 ; 1 = het -> 0
+      coding <- "0/1 (BC1)"
+    } else if (all(vals %in% c(0, 1, 2))) {
+      M <- M - 1
+      coding <- "0/1/2 (dosis)"
+    } else {
+      stop("Códigos numéricos no reconocidos: ", paste(vals, collapse = ", "))
+    }
+  } else {
+    up <- lapply(raw, function(x) toupper(trimws(as.character(x))))
+    code1 <- function(x) {
+      out <- rep(NA_real_, length(x))
+      # una letra: A/H/B
+      out[x == toupper(recurrent)] <- 1
+      out[x %in% c("H", "AB", "BA", "HET")] <- 0
+      other <- setdiff(c("A", "B"), toupper(recurrent))
+      out[x == other] <- -1
+      # dos letras: genotipos tipo AA / AB / BB o bases (CC, CT, ...)
+      two <- !is.na(x) & nchar(x) == 2 & is.na(out)
+      if (any(two)) {
+        a1 <- substr(x[two], 1, 1); a2 <- substr(x[two], 2, 2)
+        hom <- a1 == a2
+        tab <- table(x[two][hom])
+        major <- if (length(tab)) names(tab)[which.max(tab)] else NA
+        v <- ifelse(!hom, 0, ifelse(x[two] == major, 1, -1))
+        out[two] <- v
+      }
+      out
+    }
+    M <- vapply(up, code1, numeric(length(ids)))
+    if (is.null(dim(M))) M <- matrix(M, nrow = length(ids))
+    colnames(M) <- names(raw)
+    coding <- "letras"
+  }
+  rownames(M) <- ids
+  attr(M, "coding") <- coding
+  M
+}
+
+# Filtra por datos faltantes y polimorfismo, e imputa por la media
+filter_markers <- function(M, max_na = 0.2) {
+  na_frac <- colMeans(is.na(M))
+  poly <- apply(M, 2, function(x) length(unique(x[!is.na(x)])) > 1)
+  keep <- na_frac <= max_na & poly
+  info <- data.frame(marker = colnames(M), na_frac = na_frac,
+                     polymorphic = poly, kept = keep, row.names = NULL)
+  M <- M[, keep, drop = FALSE]
+  for (j in seq_len(ncol(M))) {
+    miss <- is.na(M[, j])
+    if (any(miss)) M[miss, j] <- mean(M[!miss, j])
+  }
+  list(M = M, info = info)
+}
+
+# Prueba chi-cuadrado de segregación 1:1 (BC1) por marcador
+segregation_bc1 <- function(M) {
+  res <- t(apply(M, 2, function(x) {
+    x <- round(x[!is.na(x)])
+    n1 <- sum(x == 1); n0 <- sum(x == 0); nother <- sum(x == -1)
+    n <- n1 + n0
+    chi <- if (n > 0) (n1 - n / 2)^2 / (n / 2) + (n0 - n / 2)^2 / (n / 2) else NA
+    c(hom_recurrente = n1, heterocigoto = n0, otro = nother,
+      chi2 = chi, p = if (is.na(chi)) NA else pchisq(chi, 1, lower.tail = FALSE))
+  }))
+  out <- data.frame(marker = rownames(res), res, row.names = NULL)
+  out$distorsion <- out$p < 0.05 / nrow(out)
+  out
+}
+
+# ---------------------------------------------------------------- gráfico
+manhattan_plot <- function(res, file, title, threshold) {
+  res <- res[!is.na(res$p.value) & !is.na(res$Position), ]
+  res$LG <- as.character(res$LG)
+  lg_levels <- unique(res$LG[order(suppressWarnings(as.numeric(res$LG)), res$LG)])
+  res$LG <- factor(res$LG, levels = lg_levels)
+  res <- res[order(res$LG, res$Position), ]
+  lens <- tapply(res$Position, res$LG, max)
+  offs <- c(0, cumsum(as.numeric(lens) + 10))[seq_along(lens)]
+  names(offs) <- names(lens)
+  res$x <- res$Position + offs[as.character(res$LG)]
+  res$logp <- -log10(res$p.value)
+  cols <- c("#2C6E91", "#8FB3C9")[(as.integer(res$LG) %% 2) + 1]
+
+  png(file, width = 2000, height = 900, res = 200)
+  op <- par(mar = c(4.5, 4.5, 3, 1))
+  plot(res$x, res$logp, pch = 19, cex = 0.7, col = cols, xaxt = "n",
+       xlab = "Cromosoma (posicion en cM)", ylab = expression(-log[10](p)),
+       main = title, ylim = c(0, max(c(res$logp, threshold), na.rm = TRUE) * 1.08),
+       bty = "l")
+  centers <- tapply(res$x, res$LG, function(v) mean(range(v)))
+  axis(1, at = centers, labels = names(centers), tick = FALSE)
+  abline(h = threshold, col = "#C0392B", lty = 2)
+  sig <- res$logp >= threshold
+  if (any(sig)) points(res$x[sig], res$logp[sig], pch = 19, cex = 0.9, col = "#C0392B")
+  par(op)
+  dev.off()
+}
+
+# ---------------------------------------------------------------- datos demo
+load_demo <- function() {
+  if (!requireNamespace("enhancer", quietly = TRUE))
+    stop("demo=TRUE necesita el paquete 'enhancer' (DT_cpdata).")
+  env <- new.env()
+  utils::data("DT_cpdata", package = "enhancer", envir = env)
+  utils::data("GT_cpdata", package = "enhancer", envir = env)
+  utils::data("MP_cpdata", package = "enhancer", envir = env)
+  geno <- data.frame(id = rownames(env$GT_cpdata), env$GT_cpdata, check.names = FALSE)
+  map <- env$MP_cpdata
+  names(map)[1:3] <- c("Locus", "LG", "Position")
+  list(geno = geno, map = map, pheno = env$DT_cpdata,
+       traits = c("color", "Yield", "FruitAver"))
+}
+
+# ================================================================= principal
+main <- function(opt = parse_args()) {
+  dir.create(opt$out, showWarnings = FALSE, recursive = TRUE)
+  log_msg <- function(...) cat(sprintf(...), "\n", sep = "")
+
+  # 1. Lectura -------------------------------------------------------------
+  if (isTRUE(opt$demo)) {
+    d <- load_demo()
+    geno <- d$geno; map <- d$map; pheno <- d$pheno
+    if (is.null(opt$traits)) opt$traits <- d$traits
+  } else {
+    if (is.null(opt$geno) || is.null(opt$pheno))
+      stop("Indica geno= y pheno= (y opcionalmente map=), o usa demo=TRUE.")
+    geno <- read_table_any(opt$geno, opt$geno_sheet)
+    pheno <- read_table_any(opt$pheno, opt$pheno_sheet)
+    map <- if (!is.null(opt$map)) read_table_any(opt$map, opt$map_sheet) else NULL
+  }
+  id <- opt$id
+  if (!id %in% names(pheno)) stop("Los fenotipos no tienen la columna '", id, "'.")
+  if (is.null(opt$traits)) {
+    opt$traits <- setdiff(names(pheno)[vapply(pheno, is.numeric, logical(1))], id)
+    log_msg("Caracteres detectados: %s", paste(opt$traits, collapse = ", "))
+  }
+  miss <- setdiff(opt$traits, names(pheno))
+  if (length(miss)) stop("Caracteres no encontrados: ", paste(miss, collapse = ", "))
+
+  # 2. Marcadores ----------------------------------------------------------
+  Mraw <- recode_markers(geno, id, opt$recurrent)
+  log_msg("Genotipos: %d plantas x %d marcadores (codificación %s)",
+          nrow(Mraw), ncol(Mraw), attr(Mraw, "coding"))
+  flt <- filter_markers(Mraw, opt$max_na)
+  M <- flt$M
+  write.csv(flt$info, file.path(opt$out, "marcadores_filtro.csv"), row.names = FALSE)
+  log_msg("Marcadores polimórficos que pasan el filtro: %d de %d",
+          ncol(M), ncol(Mraw))
+
+  # 3. Segregación 1:1 -----------------------------------------------------
+  seg <- segregation_bc1(Mraw[, colnames(M), drop = FALSE])
+  write.csv(seg, file.path(opt$out, "segregacion_bc1.csv"), row.names = FALSE)
+  if (any(seg$otro > 0, na.rm = TRUE))
+    log_msg("Aviso: hay genotipos homocigotos del donante; no es lo esperado en una BC1.")
+  log_msg("Marcadores con distorsión de segregación (Bonferroni): %d",
+          sum(seg$distorsion, na.rm = TRUE))
+
+  # 4. Fenotipos alineados con genotipos -----------------------------------
+  pheno[[id]] <- as.character(pheno[[id]])
+  common <- intersect(unique(pheno[[id]]), rownames(M))
+  if (length(common) < 10) stop("Menos de 10 plantas con genotipo y fenotipo.")
+  log_msg("Plantas con genotipo y fenotipo: %d", length(common))
+  M <- M[common, , drop = FALSE]
+  pheno <- pheno[pheno[[id]] %in% common, , drop = FALSE]
+  pheno$id <- factor(pheno[[id]], levels = common)
+
+  A <- A.mat(M)
+  A <- A + diag(1e-4, nrow(A))          # pequeña corrección para invertir
+  saveRDS(A, file.path(opt$out, "matriz_A.rds"))
+
+  # Mapa
+  if (!is.null(map)) {
+    names(map)[1:3] <- c("Locus", "LG", "Position")
+    map <- map[, c("Locus", "LG", "Position")]
+  } else {
+    map <- data.frame(Locus = colnames(M), LG = 1, Position = seq_len(ncol(M)))
+    log_msg("Sin mapa: se dibuja el Manhattan por orden de marcador.")
+  }
+
+  quiet <- mmes_control(diagnostics = list(verbose = FALSE))
+  threshold <- -log10(opt$alpha / ncol(M))
+  summ <- list(); all_res <- list()
+
+  # 5. Un modelo por carácter ----------------------------------------------
+  for (tr in opt$traits) {
+    log_msg("--- Carácter: %s", tr)
+    dt <- pheno[!is.na(pheno[[tr]]), , drop = FALSE]
+    dt$y <- as.numeric(dt[[tr]])
+    fit <- mmes(y ~ 1, random = ~ vsm(ism(id), Gu = A), rcov = ~ units,
+                data = dt, control = quiet)
+    vg <- as.numeric(fit$theta[[1]]); ve <- as.numeric(fit$theta[[2]])
+    h2 <- vg / (vg + ve)
+    log_msg("Vg = %.3f  Ve = %.3f  h2 (genómica) = %.3f", vg, ve, h2)
+
+    mef <- meffects_mmes(fit, term = 1, M = M, se = TRUE)
+    res <- merge(mef, map, by.x = "marker", by.y = "Locus", all.x = TRUE, sort = FALSE)
+    res$trait <- tr
+    res$logp <- -log10(res$p.value)
+    res$significativo <- res$logp >= threshold
+    res <- res[order(res$p.value), ]
+    write.csv(res, file.path(opt$out, paste0("efectos_marcador_", tr, ".csv")),
+              row.names = FALSE)
+    manhattan_plot(res, file.path(opt$out, paste0("manhattan_", tr, ".png")),
+                   sprintf("%s  (h2 = %.2f; umbral Bonferroni %.2f)", tr, h2, threshold),
+                   threshold)
+    log_msg("Marcadores significativos: %d. Mejor: %s (LG %s, %s cM, p = %.2e)",
+            sum(res$significativo, na.rm = TRUE), res$marker[1], res$LG[1],
+            format(res$Position[1]), res$p.value[1])
+
+    summ[[tr]] <- data.frame(trait = tr, n = nrow(dt), Vg = vg, Ve = ve, h2 = h2,
+                             n_sig = sum(res$significativo, na.rm = TRUE),
+                             top_marker = res$marker[1], top_LG = res$LG[1],
+                             top_pos = res$Position[1], top_p = res$p.value[1])
+    all_res[[tr]] <- res
+  }
+  summ <- do.call(rbind, summ)
+  write.csv(summ, file.path(opt$out, "resumen_caracteres.csv"), row.names = FALSE)
+
+  # 6. Correlaciones -------------------------------------------------------
+  if (length(opt$traits) > 1) {
+    rp <- cor(pheno[, opt$traits], use = "pairwise.complete.obs")
+    write.csv(rp, file.path(opt$out, "correlacion_fenotipica.csv"))
+    log_msg("Correlación fenotípica:"); print(round(rp, 3))
+
+    if (isTRUE(opt$multitrait)) {
+      dsc <- pheno[, c("id", opt$traits)]
+      dsc[, opt$traits] <- scale(dsc[, opt$traits])   # escala común
+      dl <- stackTraits(dsc, traits = opt$traits, keep = "id")
+      fitm <- tryCatch(
+        mmes(value ~ trait,
+             random = ~ vsm(usm(trait), ism(id), Gu = A),
+             rcov = ~ vsm(usm(trait), ism(record)),
+             data = dl, control = quiet),
+        error = function(e) { log_msg("El modelo multicarácter falló: %s", conditionMessage(e)); NULL })
+      if (!is.null(fitm)) {
+        rg <- covmatrix_mmes(fitm, 1)$correlation
+        re <- covmatrix_mmes(fitm, 2)$correlation
+        write.csv(rg, file.path(opt$out, "correlacion_genetica.csv"))
+        write.csv(re, file.path(opt$out, "correlacion_residual.csv"))
+        log_msg("Correlación genética (multicarácter):"); print(round(rg, 3))
+      }
+    }
+  }
+
+  log_msg("Resultados en: %s", normalizePath(opt$out))
+  invisible(list(summary = summ, results = all_res))
+}
+
+if (sys.nframe() == 0L) main()
