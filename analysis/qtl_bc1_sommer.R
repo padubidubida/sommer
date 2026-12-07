@@ -239,7 +239,8 @@ load_demo <- function() {
   # data("DT_cpdata") carga a la vez DT_cpdata, GT_cpdata y MP_cpdata
   utils::data("DT_cpdata", package = "enhancer", envir = env)
   geno <- data.frame(id = rownames(env$GT_cpdata), env$GT_cpdata, check.names = FALSE)
-  map <- env$MP_cpdata          # columnas Locus, Position, LG (por nombre)
+  map <- env$MP_cpdata
+  names(map)[1:3] <- c("Locus", "Position", "LG")   # orden de MP_cpdata
   list(geno = geno, map = map, pheno = env$DT_cpdata,
        traits = c("color", "Yield", "FruitAver"))
 }
@@ -313,9 +314,21 @@ main <- function(opt = parse_args()) {
 
   # Mapa
   if (!is.null(map)) {
-    # Por nombre si existen las columnas Locus/LG/Position; si no, por orden
-    if (!all(c("Locus", "LG", "Position") %in% names(map)))
+    # Columnas por nombre (sin distinguir mayúsculas y con sinónimos);
+    # si no se reconocen, se asume el orden Locus, LG, Position.
+    find_col <- function(pat) {
+      hit <- grep(pat, names(map), ignore.case = TRUE)
+      if (length(hit)) names(map)[hit[1]] else NA_character_
+    }
+    cols <- c(Locus = find_col("^(locus|marker|marcador|snp)$"),
+              LG = find_col("^(lg|chr|chrom|chromosome|cromosoma|linkage.*)$"),
+              Position = find_col("^(position|pos|cm|posicion|posición)$"))
+    if (anyNA(cols) || anyDuplicated(cols)) {
       names(map)[1:3] <- c("Locus", "LG", "Position")
+    } else {
+      map <- map[, cols]
+      names(map) <- names(cols)
+    }
     map <- map[, c("Locus", "LG", "Position")]
   } else {
     map <- data.frame(Locus = colnames(M), LG = 1, Position = seq_len(ncol(M)))
