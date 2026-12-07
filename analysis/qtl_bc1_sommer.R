@@ -17,13 +17,15 @@
 # Uso (desde la raíz del repo):
 #   Rscript analysis/qtl_bc1_sommer.R \
 #     geno=datos/genotipos.xlsx map=datos/mapa.xlsx pheno=datos/fenotipos.xlsx \
-#     traits=peso_fruto,brix,firmeza out=resultados
+#     traits=peso_fruto_g,brix,dias_floracion fixed=bloque out=resultados
 #
 #   Todos los argumentos son clave=valor. Opcionales:
 #     id=id                 columna con el identificador de la planta
 #     geno_sheet= map_sheet= pheno_sheet=   hoja de Excel (por defecto, la 1ª)
 #     recurrent=A           código del homocigoto del parental recurrente
 #                           cuando los genotipos vienen como letras (A/H/B)
+#     het_code=0           código del heterocigoto si los genotipos son 0/1
+#     fixed=bloque          efectos fijos (columnas separadas por comas)
 #     max_na=0.2            máx. proporción de datos faltantes por marcador
 #     alpha=0.05            nivel para el umbral de Bonferroni
 #     multitrait=TRUE       ajustar el modelo multicarácter
@@ -32,8 +34,9 @@
 # Codificación de genotipos aceptada:
 #   * numérica -1/0/1 (se usa tal cual),
 #   * numérica 0/1/2 (dosis; se resta 1),
-#   * numérica 0/1 típica de BC1 (0 = homocigoto recurrente, 1 = heterocigoto;
-#     se pasa a 1/0),
+#   * numérica 0/1 de BC1: por defecto 1 = homocigoto recurrente y
+#     0 = heterocigoto (igual que -1/0/1). Si tus datos usan 1 = heterocigoto,
+#     pasa het_code=1 y se invierte,
 #   * letras A/H/B o genotipos tipo "AA"/"AB" (homocigoto recurrente = 1,
 #     heterocigoto = 0, otro homocigoto = -1).
 # En una BC1 solo hay dos clases (homocigoto recurrente y heterocigoto), así
@@ -49,7 +52,7 @@ parse_args <- function(args = commandArgs(trailingOnly = TRUE)) {
   defaults <- list(geno = NULL, map = NULL, pheno = NULL, traits = NULL,
                    id = "id", out = "resultados_qtl",
                    geno_sheet = NULL, map_sheet = NULL, pheno_sheet = NULL,
-                   recurrent = "A", max_na = "0.2", alpha = "0.05",
+                   recurrent = "A", het_code = "0", fixed = NULL, max_na = "0.2", alpha = "0.05",
                    multitrait = "TRUE", demo = "FALSE")
   for (a in args) {
     kv <- strsplit(a, "=", fixed = TRUE)[[1]]
@@ -85,7 +88,7 @@ read_table_any <- function(path, sheet = NULL) {
 }
 
 # Convierte la tabla de genotipos (id + marcadores) en matriz -1/0/1
-recode_markers <- function(geno, id_col, recurrent = "A") {
+recode_markers <- function(geno, id_col, recurrent = "A", het_code = "0") {
   if (!id_col %in% names(geno))
     stop("La tabla de genotipos no tiene la columna '", id_col, "'.")
   ids <- as.character(geno[[id_col]])
@@ -104,8 +107,12 @@ recode_markers <- function(geno, id_col, recurrent = "A") {
     if (all(vals %in% c(-1, 0, 1)) && any(vals == -1)) {
       coding <- "-1/0/1"
     } else if (all(vals %in% c(0, 1))) {
-      M <- 1 - M                       # 0 = hom. recurrente -> 1 ; 1 = het -> 0
-      coding <- "0/1 (BC1)"
+      if (identical(het_code, "1")) {  # 0 = hom. recurrente, 1 = het
+        M <- 1 - M
+        coding <- "0/1 (BC1, 1 = heterocigoto)"
+      } else {                         # 1 = hom. recurrente, 0 = het
+        coding <- "0/1 (BC1, 1 = homocigoto recurrente)"
+      }
     } else if (all(vals %in% c(0, 1, 2))) {
       M <- M - 1
       coding <- "0/1/2 (dosis)"
@@ -237,14 +244,15 @@ main <- function(opt = parse_args()) {
   id <- opt$id
   if (!id %in% names(pheno)) stop("Los fenotipos no tienen la columna '", id, "'.")
   if (is.null(opt$traits)) {
-    opt$traits <- setdiff(names(pheno)[vapply(pheno, is.numeric, logical(1))], id)
+    opt$traits <- setdiff(names(pheno)[vapply(pheno, is.numeric, logical(1))],
+                          c(id, opt$fixed))
     log_msg("Caracteres detectados: %s", paste(opt$traits, collapse = ", "))
   }
   miss <- setdiff(opt$traits, names(pheno))
   if (length(miss)) stop("Caracteres no encontrados: ", paste(miss, collapse = ", "))
 
   # 2. Marcadores ----------------------------------------------------------
-  Mraw <- recode_markers(geno, id, opt$recurrent)
+  Mraw <- recode_markers(geno, id, opt$recurrent, opt$het_code)
   log_msg("Genotipos: %d plantas x %d marcadores (codificación %s)",
           nrow(Mraw), ncol(Mraw), attr(Mraw, "coding"))
   flt <- filter_markers(Mraw, opt$max_na)
@@ -283,6 +291,12 @@ main <- function(opt = parse_args()) {
     log_msg("Sin mapa: se dibuja el Manhattan por orden de marcador.")
   }
 
+  fx <- if (is.null(opt$fixed)) character(0) else trimws(strsplit(opt$fixed, ",")[[1]])
+  for (v in fx) {
+    if (!v %in% names(pheno)) stop("Efecto fijo no encontrado: ", v)
+    if (!is.numeric(pheno[[v]])) pheno[[v]] <- factor(pheno[[v]])
+  }
+  fixed_formula <- as.formula(paste("y ~", if (length(fx)) paste(fx, collapse = " + ") else "1"))
   quiet <- mmes_control(diagnostics = list(verbose = FALSE))
   threshold <- -log10(opt$alpha / ncol(M))
   summ <- list(); all_res <- list()
@@ -292,7 +306,7 @@ main <- function(opt = parse_args()) {
     log_msg("--- Carácter: %s", tr)
     dt <- pheno[!is.na(pheno[[tr]]), , drop = FALSE]
     dt$y <- as.numeric(dt[[tr]])
-    fit <- mmes(y ~ 1, random = ~ vsm(ism(id), Gu = A), rcov = ~ units,
+    fit <- mmes(fixed_formula, random = ~ vsm(ism(id), Gu = A), rcov = ~ units,
                 data = dt, control = quiet)
     vg <- as.numeric(fit$theta[[1]]); ve <- as.numeric(fit$theta[[2]])
     h2 <- vg / (vg + ve)
@@ -301,6 +315,8 @@ main <- function(opt = parse_args()) {
     mef <- meffects_mmes(fit, term = 1, M = M, se = TRUE)
     res <- merge(mef, map, by.x = "marker", by.y = "Locus", all.x = TRUE, sort = FALSE)
     res$trait <- tr
+    # Con la codificación 1 = hom. recurrente, 0 = het, "effect" es hom - het
+    res$efecto_het_menos_hom <- -res$effect
     res$logp <- -log10(res$p.value)
     res$significativo <- res$logp >= threshold
     res <- res[order(res$p.value), ]
@@ -329,11 +345,12 @@ main <- function(opt = parse_args()) {
     log_msg("Correlación fenotípica:"); print(round(rp, 3))
 
     if (isTRUE(opt$multitrait)) {
-      dsc <- pheno[, c("id", opt$traits)]
+      dsc <- pheno[, c("id", fx, opt$traits)]
       dsc[, opt$traits] <- scale(dsc[, opt$traits])   # escala común
-      dl <- stackTraits(dsc, traits = opt$traits, keep = "id")
+      dl <- stackTraits(dsc, traits = opt$traits, keep = c("id", fx))
+      fm <- as.formula(paste("value ~ trait", if (length(fx)) paste0("+ trait:", fx, collapse = " ") else ""))
       fitm <- tryCatch(
-        mmes(value ~ trait,
+        mmes(fm,
              random = ~ vsm(usm(trait), ism(id), Gu = A),
              rcov = ~ vsm(usm(trait), ism(record)),
              data = dl, control = quiet),
