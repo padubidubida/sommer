@@ -121,8 +121,8 @@ recode_markers <- function(geno, id_col, recurrent = "A", het_code = "0",
              ". Usa coding=auto si tus datos vienen de otra forma.")
       M <- M - 1
       coding <- "0/1/2 (dosis)"
-    } else if (all(vals %in% c(-1, 0, 1)) && any(vals == -1)) {
-      coding <- "-1/0/1"
+    } else if (all(vals >= -1 & vals <= 1) && any(vals < 0)) {
+      coding <- "-1/0/1"               # admite valores ya imputados (p. ej. -0.5)
     } else if (all(vals %in% c(0, 1))) {
       if (identical(het_code, "1")) {  # 0 = hom. recurrente, 1 = het
         M <- 1 - M
@@ -236,9 +236,8 @@ load_demo <- function() {
   if (!requireNamespace("enhancer", quietly = TRUE))
     stop("demo=TRUE necesita el paquete 'enhancer' (DT_cpdata).")
   env <- new.env()
+  # data("DT_cpdata") carga a la vez DT_cpdata, GT_cpdata y MP_cpdata
   utils::data("DT_cpdata", package = "enhancer", envir = env)
-  utils::data("GT_cpdata", package = "enhancer", envir = env)
-  utils::data("MP_cpdata", package = "enhancer", envir = env)
   geno <- data.frame(id = rownames(env$GT_cpdata), env$GT_cpdata, check.names = FALSE)
   map <- env$MP_cpdata
   names(map)[1:3] <- c("Locus", "LG", "Position")
