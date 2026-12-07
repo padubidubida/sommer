@@ -1,0 +1,52 @@
+name: QTL analysis (tomate BC1)
+
+on:
+  push:
+    paths:
+      - "analysis/**"
+      - ".github/workflows/qtl-analysis.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qtl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      OMP_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+          use-public-rspm: true
+      - name: Install dependencies
+        run: |
+          Rscript -e 'install.packages(c("enhancer","readxl","Rcpp","RcppArmadillo","RcppEigen","RcppProgress","Matrix","MASS","crayon"))'
+      - name: Install sommer from this branch
+        run: R CMD INSTALL --no-docs --no-html .
+      - name: Run QTL script on tomato BC1 data
+        run: |
+          Rscript analysis/qtl_bc1_sommer.R \
+            geno=analysis/datos_tomate_bc1/genotipos.csv \
+            map=analysis/datos_tomate_bc1/mapa.csv \
+            pheno=analysis/datos_tomate_bc1/fenotipos.csv \
+            traits=peso_fruto_g,brix,dias_floracion fixed=bloque out=resultados_qtl
+      - name: Compare with planted QTL
+        run: |
+          Rscript analysis/comparar_solucion.R resultados_qtl analysis/datos_tomate_bc1/solucion_qtl_plantados.csv
+          for f in resumen_caracteres correlacion_fenotipica correlacion_genetica correlacion_residual; do
+            echo "== $f"; cat resultados_qtl/$f.csv 2>/dev/null || echo "(no existe)"
+          done
+      - name: Demo with DT_cpdata (enhancer)
+        continue-on-error: true
+        run: Rscript analysis/qtl_bc1_sommer.R demo=TRUE coding=auto out=resultados_demo
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resultados-qtl
+          path: |
+            resultados_qtl
+            resultados_demo
