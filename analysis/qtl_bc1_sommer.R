@@ -8,7 +8,8 @@
 #      (en el diseño actual: 500 SNP, de los que ~100 segregan entre parentales).
 #   3. Comprobar la segregación 1:1 esperada en una BC1.
 #   4. Matriz de parentesco genómico: A <- A.mat(M).
-#   5. Para cada carácter: mmes(y ~ 1, random = ~vsm(ism(id), Gu = A)),
+#   5. Para cada carácter: mmes(y ~ 1, random = ~vsm(ism(id), Gu = Ai)),
+#      con Ai la inversa de (1 - blend) A + blend I,
 #      heredabilidad, efectos de marcador con meffects_mmes(se = TRUE)
 #      y gráfico Manhattan.
 #   6. Modelo multicarácter (usm(trait)) para las correlaciones genéticas,
@@ -28,6 +29,7 @@
 #     het_code=0           código del heterocigoto si los genotipos son 0/1
 #     fixed=bloque          efectos fijos (columnas separadas por comas)
 #     max_na=0.2            máx. proporción de datos faltantes por marcador
+#     blend=0.01            mezcla con la identidad para poder invertir A
 #     alpha=0.05            nivel para el umbral de Bonferroni
 #     multitrait=TRUE       ajustar el modelo multicarácter
 #     demo=TRUE             usar DT_cpdata del paquete enhancer (prueba)
@@ -57,7 +59,7 @@ parse_args <- function(args = commandArgs(trailingOnly = TRUE)) {
   defaults <- list(geno = NULL, map = NULL, pheno = NULL, traits = NULL,
                    id = "id", out = "resultados_qtl",
                    geno_sheet = NULL, map_sheet = NULL, pheno_sheet = NULL,
-                   coding = "012", recurrent = "A", het_code = "0", fixed = NULL, max_na = "0.2", alpha = "0.05",
+                   coding = "012", recurrent = "A", het_code = "0", fixed = NULL, max_na = "0.2", alpha = "0.05", blend = "0.01",
                    multitrait = "TRUE", demo = "FALSE")
   for (a in args) {
     kv <- strsplit(a, "=", fixed = TRUE)[[1]]
@@ -66,6 +68,7 @@ parse_args <- function(args = commandArgs(trailingOnly = TRUE)) {
   }
   defaults$max_na <- as.numeric(defaults$max_na)
   defaults$alpha <- as.numeric(defaults$alpha)
+  defaults$blend <- as.numeric(defaults$blend)
   defaults$multitrait <- as.logical(defaults$multitrait)
   defaults$demo <- as.logical(defaults$demo)
   if (!is.null(defaults$traits))
@@ -299,8 +302,16 @@ main <- function(opt = parse_args()) {
   pheno$id <- factor(pheno[[id]], levels = common)
 
   A <- A.mat(M)
-  A <- A + diag(1e-4, nrow(A))          # pequeña corrección para invertir
   saveRDS(A, file.path(opt$out, "matriz_A.rds"))
+  # Con 100 marcadores y más plantas que marcadores, A es singular: se mezcla
+  # con la identidad, G = (1 - blend) A + blend I, y se invierte. El solver de
+  # Henderson de mmes() necesita la inversa marcada con attr(, "inverse").
+  # meffects_mmes() recibe el mismo blend para devolver efectos exactos.
+  G <- (1 - opt$blend) * A + opt$blend * diag(nrow(A))
+  Ai <- solve(G)
+  Ai <- (Ai + t(Ai)) / 2
+  dimnames(Ai) <- dimnames(A)
+  attr(Ai, "inverse") <- TRUE
 
   # Mapa
   if (!is.null(map)) {
@@ -326,13 +337,13 @@ main <- function(opt = parse_args()) {
     log_msg("--- Carácter: %s", tr)
     dt <- pheno[!is.na(pheno[[tr]]), , drop = FALSE]
     dt$y <- as.numeric(dt[[tr]])
-    fit <- mmes(fixed_formula, random = ~ vsm(ism(id), Gu = A), rcov = ~ units,
+    fit <- mmes(fixed_formula, random = ~ vsm(ism(id), Gu = Ai), rcov = ~ units,
                 data = dt, control = quiet)
     vg <- as.numeric(fit$theta[[1]]); ve <- as.numeric(fit$theta[[2]])
     h2 <- vg / (vg + ve)
     log_msg("Vg = %.3f  Ve = %.3f  h2 (genómica) = %.3f", vg, ve, h2)
 
-    mef <- meffects_mmes(fit, term = 1, M = M, se = TRUE)
+    mef <- meffects_mmes(fit, term = 1, M = M, blend = opt$blend, se = TRUE)
     res <- merge(mef, map, by.x = "marker", by.y = "Locus", all.x = TRUE, sort = FALSE)
     res$trait <- tr
     # "effect" es el efecto por copia del alelo contado (de -1 a 1 en la
@@ -374,7 +385,7 @@ main <- function(opt = parse_args()) {
       fm <- as.formula(paste("value ~ trait", if (length(fx)) paste0("+ trait:", fx, collapse = " ") else ""))
       fitm <- tryCatch(
         mmes(fm,
-             random = ~ vsm(usm(trait), ism(id), Gu = A),
+             random = ~ vsm(usm(trait), ism(id), Gu = Ai),
              rcov = ~ vsm(usm(trait), ism(record)),
              data = dl, control = quiet),
         error = function(e) { log_msg("El modelo multicarácter falló: %s", conditionMessage(e)); NULL })
