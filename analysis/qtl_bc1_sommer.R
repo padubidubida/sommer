@@ -24,6 +24,7 @@
 #     geno_sheet= map_sheet= pheno_sheet=   hoja de Excel (por defecto, la 1ª)
 #     recurrent=A           código del homocigoto del parental recurrente
 #                           cuando los genotipos vienen como letras (A/H/B)
+#     coding=012           012 (dosis, por defecto) o auto
 #     het_code=0           código del heterocigoto si los genotipos son 0/1
 #     fixed=bloque          efectos fijos (columnas separadas por comas)
 #     max_na=0.2            máx. proporción de datos faltantes por marcador
@@ -31,9 +32,13 @@
 #     multitrait=TRUE       ajustar el modelo multicarácter
 #     demo=TRUE             usar DT_cpdata del paquete enhancer (prueba)
 #
-# Codificación de genotipos aceptada:
+# Codificación de genotipos:
+#   Por defecto (coding=012) se esperan dosis 0/1/2: 0 y 2 son los dos
+#   homocigotos y 1 el heterocigoto. Se pasan a -1/0/1 restando 1, que es lo
+#   que esperan A.mat() y meffects_mmes(). En una BC1 cada marcador tiene solo
+#   dos clases (0 y 1, o 1 y 2), según qué alelo sea el del recurrente.
+#   Con coding=auto se aceptan además:
 #   * numérica -1/0/1 (se usa tal cual),
-#   * numérica 0/1/2 (dosis; se resta 1),
 #   * numérica 0/1 de BC1: por defecto 1 = homocigoto recurrente y
 #     0 = heterocigoto (igual que -1/0/1). Si tus datos usan 1 = heterocigoto,
 #     pasa het_code=1 y se invierte,
@@ -52,7 +57,7 @@ parse_args <- function(args = commandArgs(trailingOnly = TRUE)) {
   defaults <- list(geno = NULL, map = NULL, pheno = NULL, traits = NULL,
                    id = "id", out = "resultados_qtl",
                    geno_sheet = NULL, map_sheet = NULL, pheno_sheet = NULL,
-                   recurrent = "A", het_code = "0", fixed = NULL, max_na = "0.2", alpha = "0.05",
+                   coding = "012", recurrent = "A", het_code = "0", fixed = NULL, max_na = "0.2", alpha = "0.05",
                    multitrait = "TRUE", demo = "FALSE")
   for (a in args) {
     kv <- strsplit(a, "=", fixed = TRUE)[[1]]
@@ -88,7 +93,8 @@ read_table_any <- function(path, sheet = NULL) {
 }
 
 # Convierte la tabla de genotipos (id + marcadores) en matriz -1/0/1
-recode_markers <- function(geno, id_col, recurrent = "A", het_code = "0") {
+recode_markers <- function(geno, id_col, recurrent = "A", het_code = "0",
+                           coding_in = "012") {
   if (!id_col %in% names(geno))
     stop("La tabla de genotipos no tiene la columna '", id_col, "'.")
   ids <- as.character(geno[[id_col]])
@@ -104,7 +110,15 @@ recode_markers <- function(geno, id_col, recurrent = "A", het_code = "0") {
     M <- as.matrix(data.frame(lapply(raw, function(x) as.numeric(x)),
                               check.names = FALSE))
     vals <- sort(unique(M[!is.na(M)]))
-    if (all(vals %in% c(-1, 0, 1)) && any(vals == -1)) {
+    if (identical(coding_in, "012")) {
+      # Dosis 0/1/2 (copias de un alelo): 0 y 2 homocigotos, 1 heterocigoto.
+      # En una BC1 cada marcador solo tiene dos clases (1 y 0 o 1 y 2).
+      if (!all(vals %in% c(0, 1, 2)))
+        stop("Se esperaba codificación 0/1/2 y hay valores: ", paste(vals, collapse = ", "),
+             ". Usa coding=auto si tus datos vienen de otra forma.")
+      M <- M - 1
+      coding <- "0/1/2 (dosis)"
+    } else if (all(vals %in% c(-1, 0, 1)) && any(vals == -1)) {
       coding <- "-1/0/1"
     } else if (all(vals %in% c(0, 1))) {
       if (identical(het_code, "1")) {  # 0 = hom. recurrente, 1 = het
@@ -167,12 +181,17 @@ filter_markers <- function(M, max_na = 0.2) {
 
 # Prueba chi-cuadrado de segregación 1:1 (BC1) por marcador
 segregation_bc1 <- function(M) {
+  # Tras recodificar, los homocigotos son -1 o 1 y el heterocigoto 0.
+  # En una BC1 solo debería aparecer uno de los dos homocigotos (el del
+  # recurrente); "otro_homocigoto" cuenta las plantas con el homocigoto
+  # minoritario, que no deberían existir.
   res <- t(apply(M, 2, function(x) {
     x <- round(x[!is.na(x)])
-    n1 <- sum(x == 1); n0 <- sum(x == 0); nother <- sum(x == -1)
-    n <- n1 + n0
-    chi <- if (n > 0) (n1 - n / 2)^2 / (n / 2) + (n0 - n / 2)^2 / (n / 2) else NA
-    c(hom_recurrente = n1, heterocigoto = n0, otro = nother,
+    np <- sum(x == 1); nm <- sum(x == -1); n0 <- sum(x == 0)
+    nhom <- max(np, nm); nother <- min(np, nm)
+    n <- nhom + n0
+    chi <- if (n > 0) (nhom - n / 2)^2 / (n / 2) + (n0 - n / 2)^2 / (n / 2) else NA
+    c(homocigoto = nhom, heterocigoto = n0, otro_homocigoto = nother,
       chi2 = chi, p = if (is.na(chi)) NA else pchisq(chi, 1, lower.tail = FALSE))
   }))
   out <- data.frame(marker = rownames(res), res, row.names = NULL)
@@ -252,7 +271,7 @@ main <- function(opt = parse_args()) {
   if (length(miss)) stop("Caracteres no encontrados: ", paste(miss, collapse = ", "))
 
   # 2. Marcadores ----------------------------------------------------------
-  Mraw <- recode_markers(geno, id, opt$recurrent, opt$het_code)
+  Mraw <- recode_markers(geno, id, opt$recurrent, opt$het_code, opt$coding)
   log_msg("Genotipos: %d plantas x %d marcadores (codificación %s)",
           nrow(Mraw), ncol(Mraw), attr(Mraw, "coding"))
   flt <- filter_markers(Mraw, opt$max_na)
@@ -264,8 +283,9 @@ main <- function(opt = parse_args()) {
   # 3. Segregación 1:1 -----------------------------------------------------
   seg <- segregation_bc1(Mraw[, colnames(M), drop = FALSE])
   write.csv(seg, file.path(opt$out, "segregacion_bc1.csv"), row.names = FALSE)
-  if (any(seg$otro > 0, na.rm = TRUE))
-    log_msg("Aviso: hay genotipos homocigotos del donante; no es lo esperado en una BC1.")
+  if (any(seg$otro_homocigoto > 0, na.rm = TRUE))
+    log_msg("Aviso: %d marcadores tienen los dos homocigotos; no es lo esperado en una BC1.",
+            sum(seg$otro_homocigoto > 0, na.rm = TRUE))
   log_msg("Marcadores con distorsión de segregación (Bonferroni): %d",
           sum(seg$distorsion, na.rm = TRUE))
 
@@ -315,8 +335,11 @@ main <- function(opt = parse_args()) {
     mef <- meffects_mmes(fit, term = 1, M = M, se = TRUE)
     res <- merge(mef, map, by.x = "marker", by.y = "Locus", all.x = TRUE, sort = FALSE)
     res$trait <- tr
-    # Con la codificación 1 = hom. recurrente, 0 = het, "effect" es hom - het
-    res$efecto_het_menos_hom <- -res$effect
+    # "effect" es el efecto por copia del alelo contado (de -1 a 1 en la
+    # escala recodificada). En una BC1 se traduce a heterocigoto menos
+    # homocigoto según cuál sea la clase homocigota de cada marcador.
+    hom <- apply(M, 2, function(x) { h <- round(x)[round(x) != 0]; if (length(h)) sign(mean(h)) else NA })
+    res$efecto_het_menos_hom <- -hom[res$marker] * res$effect
     res$logp <- -log10(res$p.value)
     res$significativo <- res$logp >= threshold
     res <- res[order(res$p.value), ]
